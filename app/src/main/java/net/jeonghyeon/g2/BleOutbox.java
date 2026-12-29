@@ -31,6 +31,8 @@ final class BleOutbox {
         return active == null ? null : active.frames[cursor];
     }
 
+    boolean currentIs(long session) { return active != null && active.session == session; }
+
     /** True if more fragments of this same message are pending. */
     boolean sent() {
         count--;

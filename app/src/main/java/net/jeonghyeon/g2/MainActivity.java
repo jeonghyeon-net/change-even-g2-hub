@@ -335,6 +335,10 @@ public final class MainActivity extends Activity {
         for (String part : list.split(",")) {
             for (int id : IDS) if (Integer.toString(id).equals(part.trim()) && !menu.contains(id)) menu.add(id);
         }
+        LinearLayout features = card(body, "확장 기능");
+        button(features, "내 카드 · 발표 대본", true, v -> startActivity(new Intent(this, PageActivity.class)));
+        button(features, "알림 · 길안내 전달", false, v -> startActivity(new Intent(this, MirrorActivity.class)));
+        note(features, "음성 예시: ‘카드 일정’, ‘자막 안녕하세요’, ‘영어로 번역해 줘 안녕하세요’");
         LinearLayout card = card(body, "안경 메뉴 편집");
         note(card, "표시할 기능을 5~9개 선택하고 화살표로 순서를 바꾸세요. 체크를 풀어도 기능 자체가 삭제되지는 않아요.");
         menuRows = column();

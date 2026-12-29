@@ -1,0 +1,1 @@
+-keep class net.jeonghyeon.g2.AudioLc3 { *; }

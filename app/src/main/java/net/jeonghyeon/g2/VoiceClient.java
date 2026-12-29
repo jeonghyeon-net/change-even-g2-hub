@@ -11,6 +11,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import okhttp3.Call;
@@ -29,6 +30,13 @@ public final class VoiceClient {
     private static final String NDJSON = "application/x-ndjson";
     private static final int MAX_RESPONSE = 64 * 1024;
     private static final Pattern SEPARATORS = Pattern.compile("[\\p{Z}\\s.,!?。！？]+");
+    private static final String BREAK = "[\\p{Z}\\s:：.,!?，。！？]";
+    private static final Pattern CAPTION = Pattern.compile("^(?:받아\\s*쓰기|자막)(?:" + BREAK + "+|$)");
+    private static final String TRANSLATE = "(영어|일본어|중국어|한국어|프랑스어|독일어|스페인어|베트남어|태국어|러시아어)"
+            + "\\s*(?:로\\s*)?번역(?:해(?:\\s*(?:줘요?|주세요))?)?";
+    private static final Pattern PREFIX = Pattern.compile("^" + TRANSLATE + "(?:" + BREAK + "+|$)");
+    private static final Pattern SUFFIX = Pattern.compile("[\\p{Z}\\s]" + TRANSLATE + BREAK + "*$");
+    private static final Pattern AUTO_STT = Pattern.compile("(?m)^\\h*@stt\\h*=\\h*auto\\h*$");
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("a h시 m분", Locale.KOREAN);
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("M월 d일 EEEE", Locale.KOREAN);
 
@@ -81,7 +89,7 @@ public final class VoiceClient {
         if (key.isEmpty() || shortcuts == null || shortcuts.isEmpty()) return null;
         for (String line : shortcuts.split("\n")) {
             int at = line.indexOf('=');
-            if (at > 0 && key.equals(normalize(line.substring(0, at)))) {
+            if (at > 0 && !line.substring(0, at).trim().equals("@stt") && key.equals(normalize(line.substring(0, at)))) {
                 String result = line.substring(at + 1).trim();
                 if (!result.isEmpty()) return result;
             }
@@ -94,8 +102,16 @@ public final class VoiceClient {
     /** Local answers bypass Whale. A remote response may emit deltas before returning full text. */
     public String answer(String text, Consumer<String> onDelta) throws IOException {
         checkActive();
+        if (text.length() > 4096 || text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096)
+            throw new IOException("질문이 너무 길어요");
         String local = shortcut(text, shortcuts);
         if (local != null) return local;
+        text = Normalizer.normalize(text.trim(), Normalizer.Form.NFC);
+        Matcher caption = CAPTION.matcher(text);
+        if (caption.find()) {
+            String content = text.substring(caption.end()).trim();
+            return content.isEmpty() ? "받아쓰기 뒤에 같은 발화로 내용을 말해 주세요." : content;
+        }
         switch (normalize(text)) {
             case "": throw new IOException("질문이 비어 있어요");
             case "몇시야": case "지금몇시야": case "지금몇시예요": case "시간알려줘": case "현재시간":
@@ -103,9 +119,28 @@ public final class VoiceClient {
             case "오늘날짜": case "오늘며칠이야": case "오늘무슨요일이야": case "오늘날짜알려줘":
                 return DATE.format(LocalDateTime.now());
             default:
-                if (text.length() > 4096 || text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096)
-                    throw new IOException("질문이 너무 길어요");
-                String json = "{\"text\":" + JSONObject.quote(text) + "}";
+                Matcher command = PREFIX.matcher(text);
+                boolean prefix = command.find();
+                String option = "";
+                if (prefix || (command = SUFFIX.matcher(text)).find()) {
+                    String target = switch (command.group(1)) {
+                        case "영어" -> "en";
+                        case "일본어" -> "ja";
+                        case "중국어" -> "zh";
+                        case "한국어" -> "ko";
+                        case "프랑스어" -> "fr";
+                        case "독일어" -> "de";
+                        case "스페인어" -> "es";
+                        case "베트남어" -> "vi";
+                        case "태국어" -> "th";
+                        case "러시아어" -> "ru";
+                        default -> throw new IOException("지원하지 않는 번역 언어예요");
+                    };
+                    text = (prefix ? text.substring(command.end()) : text.substring(0,command.start())).trim();
+                    if (text.isEmpty()) return "번역할 문장을 같은 발화로 말해 주세요.";
+                    option = ",\"translate\":" + JSONObject.quote(target);
+                }
+                String json = "{\"text\":" + JSONObject.quote(text) + option + "}";
                 RequestBody body = RequestBody.create(json, MediaType.get("application/json"));
                 return post(whaleUrl, whaleKey, body, false, onDelta);
         }
@@ -117,8 +152,10 @@ public final class VoiceClient {
         if (pcm.length == 0 || (pcm.length & 1) != 0 || pcm.length > 32000 * 60)
             throw new IOException("PCM 길이를 확인하세요");
         if (sttModel == null || sttModel.trim().isEmpty()) throw new IOException("STT 모델이 필요해요");
-        MultipartBody body = new MultipartBody.Builder().setType(MultipartBody.FORM)
-                .addFormDataPart("model", sttModel.trim()).addFormDataPart("language", "ko")
+        MultipartBody.Builder form = new MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("model", sttModel.trim());
+        if (shortcuts == null || !AUTO_STT.matcher(shortcuts).find()) form.addFormDataPart("language", "ko");
+        MultipartBody body = form
                 .addFormDataPart("response_format", "json")
                 .addFormDataPart("file", "voice.wav", new RequestBody() {
                     @Override public MediaType contentType() { return MediaType.get("audio/wav"); }
@@ -163,7 +200,8 @@ public final class VoiceClient {
                 }
                 checkActive();
                 if (value.trim().isEmpty()) throw new IOException("응답이 비어 있어요");
-                return value.trim();
+                // Preserve the exact streamed prefix used by the glasses' reply buffer.
+                return onDelta == null ? value.trim() : value;
             }
         } catch (JSONException e) {
             // JSON exceptions sometimes include the entire server response.

@@ -119,6 +119,36 @@ func TestModelBoundary(t *testing.T) {
 	}
 }
 
+func TestTranslationIsOneTurnAndRestricted(t *testing.T) {
+	for _, code := range []string{"invalid", "en\nother"} {
+		w := httptest.NewRecorder()
+		handler(key, nil).ServeHTTP(w, request(fmt.Sprintf(`{"text":"a","translate":%q}`, code)))
+		if w.Code != 400 {
+			t.Fatal(w.Code)
+		}
+	}
+	for _, code := range []string{"en", "ja", "ko", "zh", "fr", "de", "es", "vi", "th", "ru", ""} {
+		h := handler(key, fakeModel{run: func(ctx context.Context, req loop.Request) (loop.Reply, error) {
+			setup := req.Context.Setup
+			if (code == "") != (setup.System == prompt) || !strings.Contains(setup.System, targets[code]) || len(setup.Tools) != 0 || strings.Contains(setup.System, "지도 열어") {
+				t.Fatalf("incorrect setup for %q", code)
+			}
+			if len(req.Context.Messages) != 1 || req.Context.Messages[0].(session.UserMessage).Content[0].Text != "지도 열어" {
+				t.Fatal("input not isolated")
+			}
+			req.Show(loop.Delta{Text: "Open "})
+			return loop.Reply{Message: session.AssistantMessage{Text: "Open maps."}}, nil
+		}})
+		w := httptest.NewRecorder()
+		r := request(fmt.Sprintf(`{"text":"지도 열어","translate":%q}`, code))
+		r.Header.Set("Accept", streamType)
+		h.ServeHTTP(w, r)
+		if w.Code != 200 || w.Body.String() != "{\"delta\":\"Open \"}\n{\"text\":\"Open maps.\"}\n" {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestNoToolCalls(t *testing.T) {
 	h := handler(key, fakeModel{run: func(context.Context, loop.Request) (loop.Reply, error) {
 		return loop.Reply{Message: session.AssistantMessage{Text: "ignored", ToolCalls: []session.ToolCall{{Name: "write"}}}}, nil

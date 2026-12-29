@@ -27,6 +27,17 @@ public final class HubService extends Service implements BleLink.Listener {
     private final Object scan = new Object();
     private final Object menuWait = new Object();
     private NotificationManager nm;
+    private final PageSession pages = new PageSession();
+    private static volatile java.lang.ref.WeakReference<HubService> current = new java.lang.ref.WeakReference<>(null);
+
+    // Do not start the service, persist notification content, or replay across reconnects.
+    static void mirror(byte[] json) {
+        var session = current;
+        HubService hub = session.get();
+        if (hub != null) hub.io.post(() -> {
+            if (current == session && hub.connected && hub.turn == null) hub.link.mirror(json,hub.protocol);
+        });
+    }
     private static final class Turn {
         final long id;
         final boolean glasses;
@@ -37,7 +48,7 @@ public final class HubService extends Service implements BleLink.Listener {
         VoiceClient client;
         Boolean side;
         int count;
-        long next;
+        long next, lastAudio;
         boolean pending;
         Turn(long id, boolean glasses) { this.id = id; this.glasses = glasses; }
     }
@@ -85,9 +96,21 @@ public final class HubService extends Service implements BleLink.Listener {
                 if (l.equals(r) || !android.bluetooth.BluetoothAdapter.checkBluetoothAddress(l)
                         || !android.bluetooth.BluetoothAdapter.checkBluetoothAddress(r)) { status("좌우 주소 확인 필요"); return; }
                 reset();
-                link.connect(l,r); requested = true;
+                requested = link.connect(l,r);
             }
             case "STOP" -> { reset(); status("연결 종료"); }
+            case "PAGE" -> {
+                if (!connected || turn != null) { status("연결 후 대기 중에 카드를 열어 주세요"); return; }
+                if (pages.closed()) { status("카드를 다시 열려면 재연결하세요"); return; }
+                String title = Objects.toString(i.getStringExtra("text"),"");
+                boolean sent = !title.isBlank() && pages.show(title,protocol,frames -> link.write(false,frames,false));
+                status(sent ? "카드 표시 요청" : "카드 전송 실패");
+            }
+            case "PAGE_CLOSE" -> {
+                if (!connected || turn != null) { status("연결 후 대기 중에 종료하세요"); return; }
+                boolean sent = pages.close(protocol,frames -> link.write(false,frames,false));
+                status(sent ? "카드 종료 요청" : "카드 종료 불가");
+            }
             case "MENU" -> {
                 if (!connected || turn != null || menuMagic != -1) { status("연결 후 대기 중에 적용하세요"); return; }
                 int[] ids = Arrays.stream(setting("menu").split(",")).map(String::trim).mapToInt(Integer::parseInt).toArray();
@@ -122,6 +145,8 @@ public final class HubService extends Service implements BleLink.Listener {
         link.stopScan(); link.disconnect();
     }
     private void dropSession() {
+        if (current.get() == this) current.clear();
+        pages.reset();
         connected = authenticating = false;
         io.removeCallbacksAndMessages(idle); io.removeCallbacksAndMessages(handshake);
         io.removeCallbacksAndMessages(menuWait); menuMagic = -1;
@@ -152,6 +177,7 @@ public final class HubService extends Service implements BleLink.Listener {
     private void ready() {
         if (!send(false,protocol.prelude(),true)) return;
         connected = true; status("G2 연결됨");
+        current = new java.lang.ref.WeakReference<>(this);
         io.postDelayed(this::heartbeat,idle,4000);
         io.postDelayed(this::keepAlive,idle,60000);
     }
@@ -167,7 +193,9 @@ public final class HubService extends Service implements BleLink.Listener {
         if (suffix == 0x6402) {
             Turn t = turn;
             if (t == null || t.mic == null || (t.side != null && left != t.side)) return;
+            if (bytes.length != 200 && bytes.length != 205) return;
             t.side = left;
+            t.lastAudio = SystemClock.elapsedRealtime();
             try { if (t.mic.accept(bytes)) endCapture(t); }
             catch (RuntimeException e) { cancel(true); status("음성 형식 확인 필요"); }
             return;
@@ -187,7 +215,7 @@ public final class HubService extends Service implements BleLink.Listener {
             else if (turn != null && turn.glasses) {
                 if (e.exit()) cancel(false);
                 else if (e.complete() && turn.buffer.done()) { cancel(false); status("응답 완료"); }
-                else if (e.vadTimeout()) cancel(true);
+                else if (e.vadTimeout() && turn.mic != null) cancel(true);
                 else if (e.vadEnd() && turn.mic != null) endCapture(turn);
             }
         }
@@ -207,6 +235,9 @@ public final class HubService extends Service implements BleLink.Listener {
         io.postDelayed(() -> endCapture(t),t.capture,22000);
     }
     private void aiBeat(Turn t) {
+        if (turn == t && t.mic != null && t.side != null && SystemClock.elapsedRealtime()-t.lastAudio >= 2000) {
+            cancel(true); status("음성 전송이 끊겨 요청을 취소했어요"); return;
+        }
         if (turn == t && send(false,protocol.aiHeartbeat(++t.count),true)) io.postDelayed(() -> aiBeat(t),t,2000);
     }
     private void endCapture(Turn t) {
@@ -235,7 +266,10 @@ public final class HubService extends Service implements BleLink.Listener {
                                 || !link.write(false,protocol.analyse(),false,t.id))) cancel(true);
                     });
                     String shortcut = VoiceClient.shortcut(question,shortcuts);
-                    if (shortcut != null && shortcut.startsWith("app:")) {
+                    String card = shortcut == null ? PageActivity.voice(this,question) : null;
+                    if (card != null) {
+                        io.post(() -> result(t,card,true));
+                    } else if (shortcut != null && shortcut.startsWith("app:")) {
                         io.post(() -> { if (t == turn) result(t,launch(shortcut.substring(4).trim()),true); });
                     } else {
                         String answer = c.answer(question, delta -> {

@@ -32,6 +32,8 @@ public final class BleLink implements AutoCloseable {
 
     private static final Pattern NAME = Pattern.compile("(?:Even )?G2_([a-zA-Z0-9]+)_([LR])_[a-fA-F0-9]{6}");
     private static final UUID TX = characteristic(0x5401), RX = characteristic(0x5402), AUDIO = characteristic(0x6402);
+    private static final UUID FILE_TX = characteristic(0x7401), FILE_RX = characteristic(0x7402);
+    private static final long MIRROR = Long.MIN_VALUE;
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static UUID characteristic(int suffix) {
         return UUID.fromString("00002760-08c2-11e1-9073-0e8ac72e" + Integer.toHexString(suffix));
@@ -116,8 +118,8 @@ public final class BleLink implements AutoCloseable {
         scanCallback = null;
     }
 
-    public void connect(String leftAddress, String rightAddress) {
-        if (closed) return;
+    public boolean connect(String leftAddress, String rightAddress) {
+        if (closed) return false;
         String l = normalize(leftAddress), r = normalize(rightAddress);
         Seen a = seen.get(l), b = seen.get(r);
         if (!BluetoothAdapter.checkBluetoothAddress(l) || !BluetoothAdapter.checkBluetoothAddress(r)
@@ -125,12 +127,12 @@ public final class BleLink implements AutoCloseable {
                 || (a != null && b != null && (!a.pairId.equals(b.pairId)
                 || (a.serial != null && b.serial != null && !Arrays.equals(a.serial, b.serial))))) {
             listener.onState("같은 G2의 왼쪽과 오른쪽을 선택해 주세요");
-            return;
+            return false;
         }
         stopScan();
         if (adapter == null) {
             listener.onState("블루투스 미지원");
-            return;
+            return false;
         }
         if (!watching) {
             IntentFilter filter = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
@@ -146,6 +148,7 @@ public final class BleLink implements AutoCloseable {
         }
         left.select(l);
         right.select(r);
+        return true;
     }
 
     private static String normalize(String address) {
@@ -172,12 +175,20 @@ public final class BleLink implements AutoCloseable {
     public void setActive(boolean active) {
         if (this.active == active) return;
         this.active = active;
+        if (active) right.abortMirror();
         left.priority();
         right.priority();
     }
 
     public boolean write(boolean left, byte[] frame, boolean urgent) {
         return frame != null && write(left, List.of(frame), urgent);
+    }
+
+    /** Only small type-1 notifications are accepted; never upload configuration or firmware. */
+    public void mirror(byte[] json, G2Protocol protocol) {
+        if (active || left.stage != Stage.READY || right.stage != Stage.READY || json == null
+                || json.length == 0 || json.length > 4096 || right.maxWrite < 240) return;
+        right.beginMirror(json, protocol);
     }
 
     /** Enqueue a whole fragmented message or reject it. True is not a device ACK. */
@@ -230,6 +241,13 @@ public final class BleLink implements AutoCloseable {
         String address;
         BluetoothGatt gatt;
         BluetoothGattCharacteristic tx, rx, audio;
+        BluetoothGattCharacteristic fileTx, fileRx, inFlight;
+        final MirrorTransfer transfer = new MirrorTransfer();
+        final Runnable expireMirror = this::abortMirror;
+        boolean fileOpening, fileReady;
+        int fileType, fileSequence;
+        List<byte[]> initialCtrl;
+        byte[] initialNotification;
         Stage stage = Stage.OFF;
         int attempts, maxWrite, writeType, busyRetries;
         long readySince;
@@ -293,6 +311,13 @@ public final class BleLink implements AutoCloseable {
             gatt = null; // Discard callbacks from previous generations before any disconnect.
             stage = Stage.OFF;
             tx = rx = audio = null;
+            fileTx = fileRx = inFlight = null;
+            fileOpening = fileReady = false;
+            initialCtrl = null;
+            initialNotification = null;
+            handler.removeCallbacks(expireMirror);
+            transfer.reset();
+            if (isLeft && wasReady) right.abortMirror();
             handler.removeCallbacks(timeout);
             handler.removeCallbacks(retry);
             handler.removeCallbacks(retryWrite);
@@ -350,6 +375,8 @@ public final class BleLink implements AutoCloseable {
                         if (tx == null) tx = service.getCharacteristic(TX);
                         if (rx == null) rx = service.getCharacteristic(RX);
                         if (audio == null) audio = service.getCharacteristic(AUDIO);
+                        if (!isLeft && fileTx == null) fileTx = service.getCharacteristic(FILE_TX);
+                        if (!isLeft && fileRx == null) fileRx = service.getCharacteristic(FILE_RX);
                     }
                 }
                 if (tx == null || rx == null || audio == null) {
@@ -401,6 +428,17 @@ public final class BleLink implements AutoCloseable {
 
         @Override public void onDescriptorWrite(BluetoothGatt source, BluetoothGattDescriptor d, int status) {
             dispatch(source, () -> {
+                if (fileOpening && d.getCharacteristic() == fileRx) {
+                    handler.removeCallbacks(timeout);
+                    fileOpening = false;
+                    fileReady = status == 0;
+                    if (fileReady && initialNotification != null && !active
+                            && queue.offer(initialCtrl,false,maxWrite,0)) startFile(initialNotification);
+                    initialNotification = null;
+                    initialCtrl = null;
+                    pump();
+                    return;
+                }
                 if (stage != Stage.CONTROL && stage != Stage.MIC) return;
                 if (d.getCharacteristic() != (stage == Stage.CONTROL ? rx : audio)) return;
                 if (status != 0) {
@@ -415,6 +453,54 @@ public final class BleLink implements AutoCloseable {
                     listener.onReady(isLeft, maxWrite);
                 }
             });
+        }
+
+        void beginMirror(byte[] json, G2Protocol protocol) {
+            if (fileOpening || transfer.busy() || fileTx == null || fileRx == null) return;
+            if (fileReady) { startFile(json); return; }
+            if (writing || waiting) return;
+            try {
+                int flags = fileTx.getProperties();
+                if ((flags & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
+                    fileType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+                else if ((flags & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0)
+                    fileType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
+                else return;
+                BluetoothGattDescriptor d = fileRx.getDescriptor(CCCD);
+                if (d == null || !gatt.setCharacteristicNotification(fileRx,true)) return;
+                byte[] enable = (fileRx.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+                        ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE : BluetoothGattDescriptor.ENABLE_INDICATION_VALUE;
+                boolean sent = Build.VERSION.SDK_INT >= 33
+                        ? gatt.writeDescriptor(d,enable) == BluetoothStatusCodes.SUCCESS
+                        : d.setValue(enable) && gatt.writeDescriptor(d);
+                if (!sent) return;
+                fileOpening = true;
+                arm(5000);
+                initialCtrl = protocol.extra(4,1,3,new byte[]{8,1,16,1,24,5});
+                initialNotification = json;
+            } catch (SecurityException denied) { release(); }
+        }
+
+        void startFile(byte[] json) {
+            fileSequence += 3;
+            sendFile(transfer.begin(fileSequence,json));
+        }
+
+        void sendFile(List<byte[]> frames) {
+            if (frames == null) return;
+            handler.removeCallbacks(expireMirror);
+            if (frames.isEmpty()) return;
+            if (!queue.offer(frames,false,maxWrite,MIRROR)) { abortMirror(); return; }
+            handler.postDelayed(expireMirror,8000);
+            pump();
+        }
+
+        void abortMirror() {
+            handler.removeCallbacks(expireMirror);
+            initialCtrl = null;
+            initialNotification = null;
+            transfer.reset();
+            cancel(MIRROR);
         }
 
         void priority() {
@@ -435,16 +521,19 @@ public final class BleLink implements AutoCloseable {
         }
 
         void pump() {
-            if (writing || waiting || stage != Stage.READY) return;
+            if (writing || waiting || fileOpening || stage != Stage.READY) return;
             byte[] value = queue.current();
             if (value == null) return;
+            boolean file = queue.currentIs(MIRROR);
+            BluetoothGattCharacteristic target = file ? fileTx : tx;
+            int type = file ? fileType : writeType;
             try {
                 boolean sent;
                 if (Build.VERSION.SDK_INT >= 33) {
-                    sent = gatt.writeCharacteristic(tx, value, writeType) == android.bluetooth.BluetoothStatusCodes.SUCCESS;
+                    sent = gatt.writeCharacteristic(target, value, type) == android.bluetooth.BluetoothStatusCodes.SUCCESS;
                 } else {
-                    tx.setWriteType(writeType);
-                    sent = tx.setValue(value) && gatt.writeCharacteristic(tx);
+                    target.setWriteType(type);
+                    sent = target.setValue(value) && gatt.writeCharacteristic(target);
                 }
                 if (!sent) {
                     if (++busyRetries > 3) fail("쓰기 대기 초과");
@@ -456,6 +545,7 @@ public final class BleLink implements AutoCloseable {
                 }
                 busyRetries = 0;
                 writing = true;
+                inFlight = target;
                 arm(5_000);
             } catch (RuntimeException unavailable) {
                 fail("블루투스 쓰기 오류");
@@ -464,7 +554,7 @@ public final class BleLink implements AutoCloseable {
 
         @Override public void onCharacteristicWrite(BluetoothGatt source, BluetoothGattCharacteristic c, int status) {
             dispatch(source, () -> {
-                if (!writing || c != tx) return;
+                if (!writing || c != inFlight) return;
                 if (status != 0) {
                     fail("쓰기 오류 " + status);
                     return;
@@ -473,7 +563,7 @@ public final class BleLink implements AutoCloseable {
                 writing = false;
                 if (queue.sent()) {
                     waiting = true;
-                    handler.postDelayed(retryWrite, 50);
+                    handler.postDelayed(retryWrite, c == fileTx ? 10 : 50);
                 } else pump();
             });
         }
@@ -485,6 +575,10 @@ public final class BleLink implements AutoCloseable {
 
         @Override public void onCharacteristicChanged(BluetoothGatt source, BluetoothGattCharacteristic c, byte[] value) {
             handler.post(() -> {
+                if (source == gatt && fileReady && c == fileRx && transfer.busy()) {
+                    sendFile(transfer.ack(value));
+                    return;
+                }
                 if (source != gatt || stage != Stage.READY || (c != audio && c != rx)) return;
                 listener.onData(isLeft, c == audio ? 0x6402 : 0x5402, value);
             });

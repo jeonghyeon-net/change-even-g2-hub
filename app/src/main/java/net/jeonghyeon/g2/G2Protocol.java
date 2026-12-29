@@ -86,6 +86,13 @@ public final class G2Protocol {
         return send(MENU, 0, 3, items);
     }
 
+    List<byte[]> extra(int sid, int cmd, int field, byte[] body) {
+        if (body.length > 4096) throw new IllegalArgumentException("Oversize extension");
+        Pb pb = new Pb();
+        pb.write(body, 0, body.length);
+        return send(sid, cmd, field, pb);
+    }
+
     private List<byte[]> send(int sid, int cmd, int field, Pb body) {
         request = request == 65535 ? 1 : request + 1;
         return packet(sid, ++sequence, request, cmd, field, body);
@@ -125,7 +132,7 @@ public final class G2Protocol {
         public boolean complete() { return ai(8, 2); }
     }
 
-    private static final class Pb extends ByteArrayOutputStream {
+    static final class Pb extends ByteArrayOutputStream {
         private void varint(int n) {
             while ((n & ~127) != 0) {
                 write(128 | (n & 127));

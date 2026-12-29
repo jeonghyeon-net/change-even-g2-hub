@@ -79,6 +79,51 @@ public class VoiceClientTest {
         assertEquals(List.of("안녕", "하세요"), received);
     }
 
+    @Test public void captionsAreOneTurnAndNeverRecursive() throws Exception {
+        VoiceClient c = client(r -> { throw new AssertionError("caption posted to Whale"); });
+        assertEquals("오늘 3시, A-101!", c.answer("받아 쓰기: 오늘 3시, A-101!"));
+        assertEquals("내 지도", c.answer("자막. 내 지도"));
+        assertEquals("영어로 번역해 줘 안녕", c.answer("받아쓰기 영어로 번역해 줘 안녕"));
+        assertTrue(c.answer("받아쓰기!").contains("같은 발화"));
+        assertTrue(c.answer("영어로 번역해주세요.").contains("같은 발화"));
+        assertEquals("병원 예약", c.answer("내 메모"));
+    }
+
+    @Test public void translationSeparatesTargetFromSourceAndReturnsToOrdinaryChat() throws Exception {
+        List<String> bodies = new ArrayList<>();
+        VoiceClient c = client(chain -> {
+            Buffer body = new Buffer();
+            chain.request().body().writeTo(body);
+            bodies.add(body.readUtf8());
+            return reply(chain, "{\"delta\":\" Hello, \"}\n{\"text\":\" Hello, world!\"}\n");
+        });
+        for (String command : List.of("영어로 번역해 줘. 내 지도", "내 지도 영어로 번역해줘요!", "영어 번역: 내 지도",
+                "일본어로 번역해 주세요: 안녕!", "자막이 왜 늦어?", "영어로 번역하는 법 알려 줘")) {
+            List<String> received = new ArrayList<>();
+            assertEquals(" Hello, world!", c.answer(command,received::add));
+            assertEquals(List.of(" Hello, ", "world!"), received);
+        }
+        String en = "{\"text\":\"내 지도\",\"translate\":\"en\"}";
+        assertEquals(List.of(en, en, en, "{\"text\":\"안녕!\",\"translate\":\"ja\"}",
+                "{\"text\":\"자막이 왜 늦어?\"}", "{\"text\":\"영어로 번역하는 법 알려 줘\"}"), bodies);
+    }
+
+    @Test public void automaticSourceLanguageIsExplicitAndCaptionOnlyUsesStt() throws Exception {
+        String settings = "인사해=안녕\n@stt = auto\n내 지도=app:maps";
+        AtomicBoolean called = new AtomicBoolean();
+        VoiceClient c = new VoiceClient("https://stt.invalid/transcribe", "", "whisper-1", "", "", settings,
+                new OkHttpClient.Builder().addInterceptor(chain -> {
+                    assertFalse(called.getAndSet(true));
+                    MultipartBody m = (MultipartBody) chain.request().body();
+                    assertEquals(3, m.size());
+                    for (MultipartBody.Part p : m.parts()) assertFalse(p.headers().toString().contains("language"));
+                    return reply(chain, "{\"text\":\"자막 Good morning!\"}");
+                }).build());
+        assertNull(VoiceClient.shortcut("@stt", settings));
+        assertEquals("Good morning!", c.answer(c.transcribe(new byte[4])));
+        assertTrue(called.get());
+    }
+
     @Test public void cancellationStopsActiveAndSubsequentCalls() {
         AtomicBoolean seen = new AtomicBoolean();
         VoiceClient c = client(chain -> reply(chain, "{\"delta\":\"안녕\"}\n{\"text\":\"안녕!\"}\n"));
