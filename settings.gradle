@@ -1,0 +1,3 @@
+rootProject.name = 'WhaleG2'
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+include ':app'
